@@ -33,4 +33,6 @@ uv run spotify-csv-to-playlist "$@" \
 uv run spotify-csv-to-playlist "$@" \
     data/songs-critical-mass-2026-10.csv "Critical Mass 2026-10"
 uv run spotify-csv-to-playlist "$@" \
+    data/songs-critical-mass-2026-11.csv "Critical Mass 2026-11"
+uv run spotify-csv-to-playlist "$@" \
     data/songs-would-play.csv "Would Play"
