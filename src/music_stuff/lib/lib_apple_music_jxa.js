@@ -30,6 +30,9 @@ function findPlaylists() {
 function findPlaylistByName(name) {
     const music = Application("Music");
     const playlists = music.playlists.whose({ name: { _equals: name } });
+    if (playlists.length === 0) {
+        throw new Error("No playlist named " + name);
+    }
     if (playlists.length > 1) {
         throw new Error("More than one playlist named " + name);
     }
