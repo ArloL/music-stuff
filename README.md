@@ -67,7 +67,7 @@ Some code is macOS-only by design:
 - `lib_beatunes.py` — reads from `~/Library/Application Support/beaTunes/`
 - `lib_djay.py` — reads from `~/Music/djay/`
 
-Tests for the macOS-only paths are marked `@needs_osascript` and skip gracefully when Music.app isn't running.
+Tests for the macOS-only paths are marked `@needs_osascript` and skip gracefully when Music.app is unavailable. They import short silent tracks named `music-stuff-test-*` and remove them before and after each run.
 
 ## Adding a new CLI tool
 

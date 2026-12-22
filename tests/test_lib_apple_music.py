@@ -2,6 +2,8 @@ import json
 import shutil
 import subprocess
 import uuid
+import wave
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -53,6 +55,104 @@ needs_osascript = pytest.mark.skipif(
     not _try_launch_music(),
     reason="Music app unavailable",
 )
+
+
+# --- Music.app fixture data ---
+
+# Everything the tests create in Music.app starts with this, so that cleaning up
+# can never match the user's own items.
+_PREFIX = "music-stuff-test-"
+_FOLDER = f"{_PREFIX}folder"
+_PLAYLIST = f"{_PREFIX}playlist"
+_DUPLICATE = f"{_PREFIX}duplicate"
+
+
+def _jxa(body: str):
+    script = f"""
+    const music = Application("Music");
+    const PREFIX = {json.dumps(_PREFIX)};
+    const ours = (items) => items.whose({{ name: {{ _beginsWith: PREFIX }} }});
+    const byId = (items, id) => items.whose({{ persistentID: {{ _equals: id }} }})[0];
+    JSON.stringify((() => {{ {body} }})())
+    """
+    result = subprocess.run(
+        ["osascript", "-l", "JavaScript"],
+        input=script,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip())
+    return json.loads(result.stdout)
+
+
+def _remove_test_items() -> None:
+    """Remove everything named with _PREFIX, including leftovers of a killed run."""
+    _jxa("""
+        while (ours(music.playlists).length > 0) music.delete(ours(music.playlists)[0]);
+        return null;
+    """)
+    tracks = _jxa("""
+        const tracks = ours(music.libraryPlaylists[0].tracks);
+        const result = [];
+        for (let i = 0; i < tracks.length; i++) {
+            let location = null;
+            try { location = tracks[i].location().toString(); } catch (e) {}
+            result.push([tracks[i].persistentID(), location]);
+        }
+        return result;
+    """)
+    for track_id, location in tracks:
+        # Delete the file first: Music.app asks what to do with one that exists.
+        if location and Path(location).name.startswith(_PREFIX):
+            Path(location).unlink(missing_ok=True)
+            for folder in list(Path(location).parents)[:2]:
+                if folder.name in ("Unknown Album", "Unknown Artist"):
+                    try:
+                        folder.rmdir()
+                    except OSError:
+                        break  # not empty
+        _jxa(f"""
+            music.delete(byId(music.libraryPlaylists[0].tracks, {json.dumps(track_id)}));
+            return null;
+        """)
+
+
+def _import_silence(directory: Path, number: int) -> str:
+    path = directory / f"{_PREFIX}{number}.wav"
+    with wave.open(str(path), "wb") as f:
+        f.setnchannels(1)
+        f.setsampwidth(2)
+        f.setframerate(44100)
+        f.writeframes(bytes(2 * 44100))
+    return _jxa(f"return music.add(Path({json.dumps(str(path))})).persistentID();")
+
+
+@pytest.fixture(scope="module")
+def track_ids(tmp_path_factory):
+    """IDs of silent tracks, in _PLAYLIST inside _FOLDER. At least two, one of
+    them with the high bit set (once negative as signed int64)."""
+    _remove_test_items()
+    try:
+        directory = tmp_path_factory.mktemp("music")
+        ids: list[str] = []
+        while len(ids) < 2 or not any(i[0] in "89ABCDEF" for i in ids):
+            assert len(ids) < 30, "Music.app never assigned a high-bit ID"
+            ids.append(_import_silence(directory, len(ids)))
+        playlist = create_playlist(_PLAYLIST, ids)
+        _jxa(f"""
+            const folder = music.make({{
+                new: "folderPlaylist",
+                withProperties: {{ name: {json.dumps(_FOLDER)} }},
+            }});
+            const id = {json.dumps(playlist["persistentID"])};
+            music.move(byId(music.playlists, id), {{ to: folder }});
+            return null;
+        """)
+        yield ids
+    finally:
+        _remove_test_items()
 
 
 # --- _to_song ---
@@ -205,13 +305,11 @@ def test_delete_playlist_raises_on_error():
 
 
 @needs_osascript
-def test_create_playlist_creates_populates_and_deletes():
+def test_create_playlist_creates_populates_and_deletes(track_ids):
     """End-to-end: build a real playlist, verify its tracks (in order), then
-    delete it. Uses a unique name so it never collides with the live library."""
-    songs = find_songs_by_folder_name("Test Folder")
-    assert len(songs) >= 2, "Test Folder needs at least two tracks"
-    track_ids = [songs[0].id, songs[1].id]
-    name = f"music-stuff test {uuid.uuid4().hex[:8]}"
+    delete it."""
+    track_ids = [track_ids[1], track_ids[0]]
+    name = f"{_PREFIX}{uuid.uuid4().hex[:8]}"
 
     result = create_playlist(name, track_ids)
     try:
@@ -224,9 +322,7 @@ def test_create_playlist_creates_populates_and_deletes():
     finally:
         delete_playlist(result["persistentID"])
 
-    # The playlist is gone (find_playlist_by_name raises when there are no
-    # matches, since playlists[0] is undefined).
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match=f"No playlist named {name}"):
         find_playlist_by_name(name)
 
 
@@ -271,14 +367,25 @@ def test_find_song_by_id_passes_id_as_string_to_jxa():
 
 
 @needs_osascript
-def test_find_playlist_by_name_not_unique():
-    with pytest.raises(RuntimeError):
-        find_playlist_by_name("Chillhop")
+def test_find_playlist_by_name_not_unique(track_ids):
+    create_playlist(_DUPLICATE, [])
+    create_playlist(_DUPLICATE, [])
+    with pytest.raises(
+        RuntimeError, match=f"More than one playlist named {_DUPLICATE}"
+    ):
+        find_playlist_by_name(_DUPLICATE)
 
 
 @needs_osascript
-def test_find_playlist_by_name():
-    playlist = find_playlist_by_name("Test Folder")
+def test_find_playlist_by_name_not_found():
+    name = f"{_PREFIX}{uuid.uuid4().hex}"
+    with pytest.raises(RuntimeError, match=f"No playlist named {name}"):
+        find_playlist_by_name(name)
+
+
+@needs_osascript
+def test_find_playlist_by_name(track_ids):
+    playlist = find_playlist_by_name(_FOLDER)
     assert "id" in playlist
     assert "name" in playlist
     assert "duration" in playlist
@@ -286,38 +393,27 @@ def test_find_playlist_by_name():
 
 
 @needs_osascript
-def test_find_songs_by_folder_name():
-    result = find_songs_by_folder_name("Test Folder")
-    assert len(result) > 0
-    assert isinstance(result[0], AppleMusicSong)
-    assert any(s.name == "Sweet Unrest" for s in result)
+def test_find_songs_by_folder_name(track_ids):
+    result = find_songs_by_folder_name(_FOLDER)
+    assert all(isinstance(s, AppleMusicSong) for s in result)
+    assert [s.id for s in result] == track_ids
 
 
 @needs_osascript
-def test_find_songs_by_playlist_name():
-    result = find_songs_by_playlist_name("Ambiance")
-    assert len(result) > 0
-    assert isinstance(result[0], AppleMusicSong)
+def test_find_songs_by_playlist_name(track_ids):
+    result = find_songs_by_playlist_name(_PLAYLIST)
+    assert all(isinstance(s, AppleMusicSong) for s in result)
+    assert [s.id for s in result] == track_ids
 
 
 @needs_osascript
-def test_find_song_by_id():
+def test_find_song_by_id(track_ids):
     """Look up songs by ID, including high-bit-set IDs."""
-    songs = find_songs_by_folder_name("Test Folder")
-    reference = next(s for s in songs if s.name == "Sweet Unrest")
-
-    result = find_song_by_id(reference.id)
-    assert result is not None
-    assert isinstance(result, AppleMusicSong)
-    assert result.name == "Sweet Unrest"
-    assert result.id == reference.id
-
-    # High-bit-set ID (was negative as signed int64)
-    high_bit_ids = [s for s in songs if s.id[0] in "89ABCDEF"]
-    if high_bit_ids:
-        hb = find_song_by_id(high_bit_ids[0].id)
-        assert hb is not None
-        assert hb.id == high_bit_ids[0].id
+    for number, track_id in enumerate(track_ids):
+        result = find_song_by_id(track_id)
+        assert isinstance(result, AppleMusicSong)
+        assert result.id == track_id
+        assert result.name == f"{_PREFIX}{number}"
 
 
 @needs_osascript
@@ -327,18 +423,10 @@ def test_find_song_by_id_returns_none_when_not_found():
 
 
 @needs_osascript
-def test_set_song_bpm():
-    songs = find_songs_by_folder_name("Test Folder")
-    song = songs[0]
-    original_bpm = song.bpm
-
-    set_song_bpm(song.id, 999)
-    updated = find_song_by_id(song.id)
-    assert updated.bpm == 999
-
-    set_song_bpm(song.id, original_bpm)
-    restored = find_song_by_id(song.id)
-    assert restored.bpm == original_bpm
+def test_set_song_bpm(track_ids):
+    for bpm in (999, 120):
+        set_song_bpm(track_ids[0], bpm)
+        assert find_song_by_id(track_ids[0]).bpm == bpm
 
 
 @needs_osascript
